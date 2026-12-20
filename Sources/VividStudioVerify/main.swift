@@ -453,6 +453,9 @@ struct VerifyMain {
         print("33. Testing Real End-to-End AI Healing Performance (FLUX.2, Cache Hit, Upscaler & LaMa)...")
         try await verifyAIHealingPerformanceBenchmarks()
 
+        print("34. Testing Link-Only Import (No Copy) & Portable Mini Library (photos.vs)...")
+        try await verifyLinkedImportAndMiniLibrary(tempRoot: tempRoot, sampleImageURL: pngURL)
+
         print("ALL VERIFICATION CHECKS PASSED!")
     }
 
@@ -3758,5 +3761,175 @@ struct VerifyMain {
                      passCount, results.count,
                      results.isEmpty ? 0 : (Double(passCount) / Double(results.count) * 100.0),
                      avgTime, avgSeam, avgTex, smudgeCount, seamFailCount))
+    }
+
+    static func verifyLinkedImportAndMiniLibrary(tempRoot: URL, sampleImageURL: URL) async throws {
+        let fm = FileManager.default
+        let sourceFolder = tempRoot.appendingPathComponent("LinkedSourceFolder", isDirectory: true)
+        let lib1Root = tempRoot.appendingPathComponent("LinkedLib1", isDirectory: true)
+        let lib2Root = tempRoot.appendingPathComponent("LinkedLib2", isDirectory: true)
+        try fm.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lib1Root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lib2Root, withIntermediateDirectories: true)
+
+        let srcPhoto1 = sourceFolder.appendingPathComponent("LINK_001.png")
+        let srcPhoto2 = sourceFolder.appendingPathComponent("LINK_002.png")
+        try fm.copyItem(at: sampleImageURL, to: srcPhoto1)
+        let distinctCI = CIFilter(name: "CILinearGradient", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 320, y: 240),
+            "inputColor0": CIColor(red: 0.1, green: 0.2, blue: 0.8),
+            "inputColor1": CIColor(red: 0.2, green: 0.85, blue: 0.3)
+        ])!.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: 320, height: 240))
+        try ImagePipeline.shared.context.writePNGRepresentation(
+            of: distinctCI,
+            to: srcPhoto2,
+            format: .RGBA8,
+            colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            options: [:]
+        )
+
+        // 34a. Link-only import (0-byte copy: creates symlink + stores linkedSourcePath)
+        let candidates1 = PhotoImporter.scanImportCandidates(
+            from: sourceFolder,
+            libraryRoot: lib1Root,
+            allowedExtensions: ["png"]
+        )
+        check(candidates1.count == 2, "Expected 2 PNG candidates in LinkedSourceFolder, got \(candidates1.count)")
+
+        let catalog1 = try CatalogStore(libraryRoot: lib1Root)
+        let imported1 = try await PhotoImporter.importCandidates(
+            candidates1,
+            into: catalog1,
+            skipExisting: true,
+            autoApplyAppleStyle: false,
+            linkInPlace: true
+        )
+        check(imported1.count == 2, "Expected 2 linked photos imported, got \(imported1.count)")
+        guard var linkedAsset = imported1.first(where: { $0.fileName == "LINK_001.png" }) else {
+            check(false, "Missing LINK_001.png in imported linked assets")
+            return
+        }
+        check(linkedAsset.isLinked, "Imported photo with linkInPlace=true must have isLinked == true")
+        let linkedURL = linkedAsset.linkedSourcePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
+        check(linkedURL == srcPhoto1.resolvingSymlinksInPath(),
+              "linkedSourcePath must point to original file: expected \(srcPhoto1.resolvingSymlinksInPath().path), got \(String(describing: linkedURL?.path))")
+
+        let destLinkURL = lib1Root.appendingPathComponent(linkedAsset.relativePath)
+        let linkAttrs = try fm.attributesOfItem(atPath: destLinkURL.path)
+        check((linkAttrs[.type] as? FileAttributeType) == .typeSymbolicLink,
+              "Destination inside libraryRoot must be a symbolic link, not a copied regular file")
+        let resolvedURL = await catalog1.fileURL(for: linkedAsset)
+        check(resolvedURL.standardizedFileURL == srcPhoto1.standardizedFileURL,
+              "CatalogStore.fileURL(for:) must resolve linked photo to original source path")
+
+        // Reconciliation must preserve linked photos and must NOT re-import symlinks
+        let reconcile = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog1)
+        check(reconcile.removedMissingFromDisk == 0 && reconcile.addedFromDisk == 0,
+              "reconcileLibraryWithDisk must preserve linked photos (removed=\(reconcile.removedMissingFromDisk), added=\(reconcile.addedFromDisk))")
+
+        // 34b. Attach edits, rating, caption, local mask PNG, and FLUX.2 patch, then backup to `<sourceFolder>/photos.vs/`
+        let lib1MasksDir = lib1Root.appendingPathComponent(".r5studio/masks", isDirectory: true)
+        try fm.createDirectory(at: lib1MasksDir, withIntermediateDirectories: true)
+        let maskFileName = "test_minilib_mask_\(UUID().uuidString).png"
+        let maskData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x42, 0x99])
+        try maskData.write(to: lib1MasksDir.appendingPathComponent(maskFileName))
+
+        let fluxStroke = HealingStroke(
+            mode: .flux2Generative,
+            points: [HealingPoint(x: 0.4, y: 0.4), HealingPoint(x: 0.5, y: 0.5)],
+            sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+            radius: 0.04,
+            feather: 0.1,
+            opacity: 1.0,
+            seed: 4242,
+            steps: 4,
+            prompt: "minilib test prompt",
+            roiScale: 2.4
+        )
+        let patchKey = Flux2InpaintingEngine.cacheKeyString(for: fluxStroke)
+        let patchDir = Flux2InpaintingEngine.diskPatchCacheFolder
+        try fm.createDirectory(at: patchDir, withIntermediateDirectories: true)
+        let localPatchPNG = patchDir.appendingPathComponent("\(patchKey).png")
+        let localPatchJSON = patchDir.appendingPathComponent("\(patchKey).json")
+        let patchPNGBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03, 0x04])
+        let patchJSONBytes = Data("{\"originX\":10,\"originY\":20,\"width\":64,\"height\":64}".utf8)
+        try patchPNGBytes.write(to: localPatchPNG)
+        try patchJSONBytes.write(to: localPatchJSON)
+        defer {
+            try? fm.removeItem(at: localPatchPNG)
+            try? fm.removeItem(at: localPatchJSON)
+        }
+
+        linkedAsset.edits.exposure = 0.65
+        linkedAsset.edits.maskLayers = [
+            MaskLayerConfig(name: "主體", kind: .subject, maskFileName: maskFileName)
+        ]
+        linkedAsset.edits.healingStrokes = [fluxStroke]
+        linkedAsset.rating = 4
+        linkedAsset.caption = "MiniLib Test"
+        try await catalog1.upsertPhoto(linkedAsset)
+
+        guard let backupSummary = MiniLibraryStore.shared.backupFolderSync(
+            sourceFolder,
+            assets: [linkedAsset],
+            localMasksDirectory: lib1MasksDir
+        ) else {
+            check(false, "MiniLibraryStore.backupFolderSync returned nil on writable folder")
+            return
+        }
+        check(backupSummary.backedUpPhotos == 1 && backupSummary.copiedMasks == 1 && backupSummary.copiedPatches == 1,
+              "MiniLibrary backup expected 1 photo, 1 mask, 1 patch; got photos=\(backupSummary.backedUpPhotos) masks=\(backupSummary.copiedMasks) patches=\(backupSummary.copiedPatches)")
+
+        let miniDir = sourceFolder.appendingPathComponent("photos.vs", isDirectory: true)
+        check(fm.fileExists(atPath: miniDir.appendingPathComponent("manifest.json").path), "photos.vs/manifest.json missing")
+        check(fm.fileExists(atPath: miniDir.appendingPathComponent("masks/\(maskFileName)").path), "photos.vs/masks PNG missing")
+        check(fm.fileExists(atPath: miniDir.appendingPathComponent("patches/\(patchKey).png").path), "photos.vs/patches PNG missing")
+        check(fm.fileExists(atPath: miniDir.appendingPathComponent("patches/\(patchKey).json").path), "photos.vs/patches JSON missing")
+
+        // Scanner must skip `photos.vs/` so backup mask/patch PNGs are NEVER listed as import candidates
+        let rescanAfterBackup = PhotoImporter.scanImportCandidates(
+            from: sourceFolder,
+            libraryRoot: lib2Root,
+            allowedExtensions: ["png"]
+        )
+        check(rescanAfterBackup.count == 2,
+              "scanImportCandidates must skip photos.vs/ (expected 2 source PNGs, got \(rescanAfterBackup.count))")
+
+        // 34c. Wipe local FLUX.2 patch cache and re-import into a brand-new CatalogStore to verify full restore
+        try? fm.removeItem(at: localPatchPNG)
+        try? fm.removeItem(at: localPatchJSON)
+        check(!fm.fileExists(atPath: localPatchPNG.path), "Local FLUX.2 patch must be cleared before restore test")
+
+        let catalog2 = try CatalogStore(libraryRoot: lib2Root)
+        let imported2 = try await PhotoImporter.importCandidates(
+            rescanAfterBackup,
+            into: catalog2,
+            skipExisting: true,
+            autoApplyAppleStyle: true,
+            linkInPlace: true
+        )
+        guard let restoredAsset = imported2.first(where: { $0.fileName == "LINK_001.png" }) else {
+            check(false, "Missing restored LINK_001.png in brand-new catalog")
+            return
+        }
+        check(abs(restoredAsset.edits.exposure - 0.65) < 0.001,
+              "Restored exposure expected 0.65, got \(restoredAsset.edits.exposure)")
+        check(restoredAsset.rating == 4, "Restored rating expected 4, got \(restoredAsset.rating)")
+        check(restoredAsset.caption == "MiniLib Test", "Restored caption mismatch: \(restoredAsset.caption)")
+        check(restoredAsset.edits.maskLayers.first?.maskFileName == maskFileName, "Restored mask config missing")
+        let restoredMaskURL = lib2Root.appendingPathComponent(".r5studio/masks/\(maskFileName)")
+        check((try? Data(contentsOf: restoredMaskURL)) == maskData, "Restored local mask PNG bytes mismatch")
+        check((try? Data(contentsOf: localPatchPNG)) == patchPNGBytes, "Restored FLUX.2 patch PNG bytes mismatch")
+        check((try? Data(contentsOf: localPatchJSON)) == patchJSONBytes, "Restored FLUX.2 patch JSON bytes mismatch")
+
+        // 34d. Safe deletion of linked photo: removes symlink + DB row, NEVER touches original file
+        let reclaimed = try await catalog1.permanentlyDeletePhotos(ids: [linkedAsset.id])
+        check(reclaimed == 0, "Permanently deleting a linked photo should reclaim 0 bytes of original file, got \(reclaimed)")
+        check(!fm.fileExists(atPath: destLinkURL.path), "Symlink inside libraryRoot must be removed on permanent delete")
+        check(fm.fileExists(atPath: srcPhoto1.path), "Original source file MUST remain untouched after deleting linked photo!")
+        let remaining1 = try await catalog1.loadAllPhotos()
+        check(!remaining1.contains(where: { $0.id == linkedAsset.id }), "Deleted linked photo row must be removed from SQLite")
+        print("   Link-Only Import (0-byte copy), photos.vs Backup & Restore, and Safe Deletion OK")
     }
 }

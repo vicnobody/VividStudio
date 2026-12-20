@@ -183,6 +183,9 @@ public actor CatalogStore {
         if !cols.contains("trashed_at") {
             migrations.append("ALTER TABLE photos ADD COLUMN trashed_at REAL;")
         }
+        if !cols.contains("linked_source_path") {
+            migrations.append("ALTER TABLE photos ADD COLUMN linked_source_path TEXT;")
+        }
         migrations.append("CREATE INDEX IF NOT EXISTS idx_photos_file_name_size ON photos(file_name, file_size);")
 
         for stmtSQL in migrations {
@@ -196,7 +199,10 @@ public actor CatalogStore {
     }
 
     public func fileURL(for asset: PhotoAsset) -> URL {
-        libraryRoot.appendingPathComponent(asset.relativePath)
+        if let linked = asset.linkedSourcePath, !linked.isEmpty {
+            return URL(fileURLWithPath: linked)
+        }
+        return libraryRoot.appendingPathComponent(asset.relativePath)
     }
 
     public func thumbnailURL(for assetID: UUID) -> URL {
@@ -207,7 +213,7 @@ public actor CatalogStore {
         let sql = """
         SELECT id, relative_path, file_name, capture_date, import_date, rating,
                camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-               width, height, edits_json, caption, is_trashed, trashed_at
+               width, height, edits_json, caption, is_trashed, trashed_at, linked_source_path
         FROM photos
         ORDER BY capture_date ASC, file_name ASC;
         """
@@ -251,6 +257,7 @@ public actor CatalogStore {
             let trashedAt = sqlite3_column_type(stmt, 17) == SQLITE_NULL
                 ? nil
                 : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 17))
+            let linkedSourcePath = columnString(stmt, index: 18)
 
             results.append(PhotoAsset(
                 id: id,
@@ -270,7 +277,8 @@ public actor CatalogStore {
                 edits: edits,
                 caption: caption,
                 isTrashed: isTrashed,
-                trashedAt: trashedAt
+                trashedAt: trashedAt,
+                linkedSourcePath: linkedSourcePath
             ))
         }
         return results
@@ -281,8 +289,8 @@ public actor CatalogStore {
         INSERT INTO photos (
             id, relative_path, file_name, capture_date, import_date, rating,
             camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-            width, height, edits_json, file_size, thumb_dhash, caption, is_trashed, trashed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            width, height, edits_json, file_size, thumb_dhash, caption, is_trashed, trashed_at, linked_source_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(relative_path) DO UPDATE SET
             file_name = excluded.file_name,
             capture_date = excluded.capture_date,
@@ -300,7 +308,8 @@ public actor CatalogStore {
             thumb_dhash = COALESCE(excluded.thumb_dhash, photos.thumb_dhash),
             caption = excluded.caption,
             is_trashed = excluded.is_trashed,
-            trashed_at = excluded.trashed_at;
+            trashed_at = excluded.trashed_at,
+            linked_source_path = COALESCE(excluded.linked_source_path, photos.linked_source_path);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -339,6 +348,7 @@ public actor CatalogStore {
         sqlite3_bind_text(stmt, 18, asset.caption, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int(stmt, 19, asset.isTrashed ? 1 : 0)
         bindOptionalDouble(stmt, index: 20, value: asset.trashedAt?.timeIntervalSince1970)
+        bindOptionalText(stmt, index: 21, value: asset.linkedSourcePath)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
@@ -607,10 +617,9 @@ public actor CatalogStore {
                 if sqlite3_step(lookupStmt) == SQLITE_ROW,
                    let relPath = columnString(lookupStmt, index: 0) {
                     let fileURL = libraryRoot.appendingPathComponent(relPath)
-                    if fm.fileExists(atPath: fileURL.path) {
-                        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                            ?? (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int64)
-                            ?? 0
+                    if let attrs = try? fm.attributesOfItem(atPath: fileURL.path) {
+                        let isSymlink = (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+                        let size = isSymlink ? 0 : ((attrs[.size] as? Int64) ?? 0)
                         if (try? fm.removeItem(at: fileURL)) != nil {
                             reclaimedBytes += size
                         }

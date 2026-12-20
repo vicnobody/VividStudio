@@ -244,6 +244,7 @@ struct ImportSheetView: View {
     @State private var hideExisting: Bool = false
     @State private var autoApplyAppleStyle: Bool = true
     @State private var autoApplyGeometry: Bool = true
+    @AppStorage("VividStudio.importLinkInPlace") private var linkInPlace: Bool = false
     @State private var extensionFilter: ImportExtensionFilter = .cr3Only
     @State private var lastClickedVisiblePos: Int? = nil
 
@@ -268,8 +269,13 @@ struct ImportSheetView: View {
         let selected = viewModel.importCandidates.filter { $0.isSelected && !(skipExisting && $0.alreadyExists) }
         guard !selected.isEmpty else { return nil }
         let totalMB = Double(selected.reduce(UInt64(0)) { $0 + $1.fileSize }) / (1024.0 * 1024.0)
-        // Estimate ~120 MB/s copy + ~0.18s per-file EXIF/thumbnail overhead across concurrent workers
-        let seconds = max(1, Int((totalMB / 120.0 + Double(selected.count) * 0.18).rounded()))
+        // Link mode skips file copy (only EXIF + thumbnail); copy mode estimates ~120 MB/s + per-file overhead.
+        let seconds: Int
+        if linkInPlace {
+            seconds = max(1, Int((Double(selected.count) * 0.12).rounded()))
+        } else {
+            seconds = max(1, Int((totalMB / 120.0 + Double(selected.count) * 0.18).rounded()))
+        }
         if seconds < 60 {
             return "預估匯入時間：約 \(seconds) 秒"
         }
@@ -356,6 +362,10 @@ struct ImportSheetView: View {
                 Toggle("自動空間校正", isOn: $autoApplyGeometry)
                     .controlSize(.small)
 
+                Toggle("連結原檔（不複製，備份 photos.vs）", isOn: $linkInPlace)
+                    .controlSize(.small)
+                    .help("不複製原始照片，僅建立檔案連結；遮罩與修圖參數存於本機快取，閒置時自動備份迷你圖庫至原資料夾的 photos.vs")
+
                 Spacer()
 
                 Button("全選新照片") {
@@ -441,7 +451,9 @@ struct ImportSheetView: View {
             // Footer
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/VividStudio")
+                    Text(linkInPlace
+                        ? "已勾選 \(selectedCount) 張準備連結（不複製原檔，參數與遮罩存本機快取並備份 photos.vs）"
+                        : "已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/VividStudio")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let etaText = estimatedImportTimeText {
@@ -456,11 +468,12 @@ struct ImportSheetView: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("匯入 (\(selectedCount))") {
+                Button(linkInPlace ? "連結匯入 (\(selectedCount))" : "匯入 (\(selectedCount))") {
                     viewModel.executeSelectedImport(
                         skipExisting: skipExisting,
                         autoApplyAppleStyle: autoApplyAppleStyle,
-                        autoApplyGeometry: autoApplyGeometry
+                        autoApplyGeometry: autoApplyGeometry,
+                        linkInPlace: linkInPlace
                     )
                 }
                 .buttonStyle(.borderedProminent)

@@ -141,8 +141,8 @@ public enum PhotoImporter {
             let name = fileURL.lastPathComponent
             let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
             if vals?.isDirectory == true {
-                // Skip NAS metadata/recycle/snapshot directories (e.g. Synology @eaDir/IMG_0001.CR3/, #recycle, #snapshot, .@__thumb)
-                if name.hasPrefix(".") || name.hasPrefix("@") || name.hasPrefix("#") {
+                // Skip NAS metadata/recycle/snapshot directories and VividStudio portable mini-libraries (photos.vs)
+                if name.hasPrefix(".") || name.hasPrefix("@") || name.hasPrefix("#") || name.lowercased() == MiniLibraryStore.folderName {
                     enumerator.skipDescendants()
                 }
                 continue
@@ -265,6 +265,7 @@ public enum PhotoImporter {
         skipExisting: Bool = true,
         autoApplyVicStyle: Bool = false,
         autoApplyAppleStyle: Bool = false,
+        linkInPlace: Bool = false,
         onPhotoImported: (@Sendable (PhotoAsset) -> Void)? = nil,
         onProgress: (@Sendable (ImportProgress) -> Void)? = nil
     ) async throws -> [PhotoAsset] {
@@ -374,7 +375,21 @@ public enum PhotoImporter {
             return []
         }
 
-        // Phase 2: Bounded concurrent copy + EXIF + thumbnail + dHash pipeline
+        // Pre-load any portable mini-library manifests (`<sourceFolder>/photos.vs/manifest.json`)
+        // so previously saved edits, masks, and generative healing patches restore automatically.
+        var miniManifestsByFolder: [String: MiniLibraryStore.Manifest] = [:]
+        for item in preparedItems {
+            let folderURL = item.candidate.sourceURL.deletingLastPathComponent()
+            let folderPath = folderURL.standardizedFileURL.path
+            if miniManifestsByFolder[folderPath] == nil,
+               let manifest = MiniLibraryStore.shared.loadManifest(in: folderURL) {
+                miniManifestsByFolder[folderPath] = manifest
+            }
+        }
+        let capturedManifests = miniManifestsByFolder
+        let localMasksDir = libraryRoot.appendingPathComponent(".r5studio/masks", isDirectory: true)
+
+        // Phase 2: Bounded concurrent copy/link + EXIF + thumbnail + dHash pipeline
         let maxConcurrency = min(preparedItems.count, min(6, max(1, ProcessInfo.processInfo.activeProcessorCount)))
         var completedResults: [ProcessedImportItem] = []
         completedResults.reserveCapacity(preparedItems.count)
@@ -386,37 +401,78 @@ public enum PhotoImporter {
             func enqueue(_ item: PreparedImportItem) {
                 group.addTask {
                     try Task.checkCancellation()
-                    if item.candidate.sourceURL.standardizedFileURL != item.finalDestURL.standardizedFileURL {
-                        try FileManager.default.copyItem(at: item.candidate.sourceURL, to: item.finalDestURL)
+                    let readURL: URL
+                    let linkedSourcePath: String?
+                    if linkInPlace {
+                        // Link-only mode: do NOT copy the original file; create a lightweight symlink
+                        // in the library date folder and read directly from the source file.
+                        if item.candidate.sourceURL.standardizedFileURL != item.finalDestURL.standardizedFileURL {
+                            try? FileManager.default.createSymbolicLink(
+                                at: item.finalDestURL,
+                                withDestinationURL: item.candidate.sourceURL
+                            )
+                        }
+                        readURL = item.candidate.sourceURL
+                        linkedSourcePath = item.candidate.sourceURL.path
+                    } else {
+                        if item.candidate.sourceURL.standardizedFileURL != item.finalDestURL.standardizedFileURL {
+                            try FileManager.default.copyItem(at: item.candidate.sourceURL, to: item.finalDestURL)
+                        }
+                        readURL = item.finalDestURL
+                        linkedSourcePath = nil
                     }
                     try Task.checkCancellation()
 
                     let resolvedMetadata: ExtractedMetadata = item.needsFullMetadataExtraction
-                        ? extractMetadata(from: item.finalDestURL)
+                        ? extractMetadata(from: readURL)
                         : item.candidate.metadata
 
-                    let initialEdits: EditParameters
-                    if autoApplyVicStyle {
-                        initialEdits = ImagePipeline.shared.computeVicAutoStyle(
-                            from: item.finalDestURL,
-                            metadata: resolvedMetadata,
-                            baseEdits: EditParameters()
+                    // Check if `<sourceFolder>/photos.vs/` has saved edits/masks/patches for this file.
+                    let sourceFolderURL = item.candidate.sourceURL.deletingLastPathComponent()
+                    let restored: MiniLibraryStore.RestoredEntry? = {
+                        guard let manifest = capturedManifests[sourceFolderURL.standardizedFileURL.path] else {
+                            return nil
+                        }
+                        return MiniLibraryStore.shared.restoreEntryIfPresent(
+                            in: sourceFolderURL,
+                            fileName: item.candidate.fileName,
+                            manifest: manifest,
+                            localMasksDirectory: localMasksDir
                         )
-                    } else if autoApplyAppleStyle {
-                        initialEdits = EditParameters.appleStylePreset(preservingFrom: EditParameters())
+                    }()
+
+                    let initialEdits: EditParameters
+                    let initialRating: Int
+                    let initialCaption: String
+                    if let restored {
+                        initialEdits = restored.edits
+                        initialRating = restored.rating
+                        initialCaption = restored.caption
                     } else {
-                        initialEdits = EditParameters()
+                        if autoApplyVicStyle {
+                            initialEdits = ImagePipeline.shared.computeVicAutoStyle(
+                                from: readURL,
+                                metadata: resolvedMetadata,
+                                baseEdits: EditParameters()
+                            )
+                        } else if autoApplyAppleStyle {
+                            initialEdits = EditParameters.appleStylePreset(preservingFrom: EditParameters())
+                        } else {
+                            initialEdits = EditParameters()
+                        }
+                        initialRating = 0
+                        initialCaption = ""
                     }
 
                     let generatedDHash = generateThumbnailAndDHash(
-                        from: item.finalDestURL,
+                        from: readURL,
                         to: item.thumbURL,
                         maxPixelSize: 512
                     )
                     let finalDHash = item.resolvedDHash ?? generatedDHash
                     let finalFileSize = item.candidate.fileSize > 0
                         ? item.candidate.fileSize
-                        : (fileSize(of: item.finalDestURL) ?? 0)
+                        : (fileSize(of: readURL) ?? 0)
 
                     let asset = PhotoAsset(
                         id: item.assetID,
@@ -424,7 +480,7 @@ public enum PhotoImporter {
                         fileName: item.finalDestURL.lastPathComponent,
                         captureDate: resolvedMetadata.captureDate,
                         importDate: Date(),
-                        rating: 0,
+                        rating: initialRating,
                         cameraModel: resolvedMetadata.cameraModel,
                         lensModel: resolvedMetadata.lensModel,
                         iso: resolvedMetadata.iso,
@@ -433,7 +489,9 @@ public enum PhotoImporter {
                         focalLength: resolvedMetadata.focalLength,
                         width: resolvedMetadata.width,
                         height: resolvedMetadata.height,
-                        edits: initialEdits
+                        edits: initialEdits,
+                        caption: initialCaption,
+                        linkedSourcePath: linkedSourcePath
                     )
 
                     return ProcessedImportItem(

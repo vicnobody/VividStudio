@@ -855,6 +855,7 @@ public final class LibraryViewModel {
                 try? await catalog.updateEdits(id: photoID, edits: editsToSave)
             }
         }
+        scheduleMiniLibraryBackupIfLinked(photoID: photoID)
     }
 
     private func startSD15QueueWorkerIfNeeded() {
@@ -2111,7 +2112,9 @@ public final class LibraryViewModel {
         if let cached = fileSizeTextCache[photo.id] {
             return cached.isEmpty ? nil : cached
         }
-        let url = photoURLCache[photo.id] ?? libraryRoot.appendingPathComponent(photo.relativePath)
+        let url = photoURLCache[photo.id]
+            ?? (photo.linkedSourcePath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) })
+            ?? libraryRoot.appendingPathComponent(photo.relativePath)
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         guard let bytes, bytes > 0 else {
             fileSizeTextCache[photo.id] = ""
@@ -2567,6 +2570,7 @@ public final class LibraryViewModel {
                 self.pendingCaptionSave = nil
             }
             try? await catalog.updateCaption(id: id, caption: text)
+            self.scheduleMiniLibraryBackupIfLinked(photoID: id)
         }
     }
 
@@ -2621,6 +2625,9 @@ public final class LibraryViewModel {
             guard let catalog else { return }
             for id in targetIDs {
                 try? await catalog.updateRating(id: id, rating: clamped)
+            }
+            for id in targetIDs {
+                self.scheduleMiniLibraryBackupIfLinked(photoID: id)
             }
         }
     }
@@ -2812,6 +2819,51 @@ public final class LibraryViewModel {
             try? await catalog.updateEdits(id: id, edits: edits)
             try? await catalog.insertHistoryNode(node)
             try? await catalog.updateHistoryState(photoID: id, currentNodeID: currentID, activeTipNodeID: tipID)
+            self.scheduleMiniLibraryBackupIfLinked(photoID: id)
+        }
+    }
+
+    // MARK: - Portable Mini Library (`<sourceFolder>/photos.vs`) Background Backup
+
+    private var miniLibraryBackupTasks: [String: Task<Void, Never>] = [:]
+
+    private func scheduleMiniLibraryBackupIfLinked(photoID: UUID) {
+        if let active = activePrimaryPhoto, active.id == photoID, let folder = active.linkedSourceFolderURL {
+            scheduleMiniLibraryBackup(for: folder)
+            return
+        }
+        if let idx = photoIndexByID[photoID], idx < photos.count, let folder = photos[idx].linkedSourceFolderURL {
+            scheduleMiniLibraryBackup(for: folder)
+        }
+    }
+
+    /// Schedules a low-priority idle backup of all linked photos belonging to `folderURL`
+    /// into `<folderURL>/photos.vs/` (edits manifest + local masks + FLUX.2/Qwen healing patches).
+    public func scheduleMiniLibraryBackup(for folderURL: URL, delaySeconds: Double = 5.0) {
+        let folderKey = folderURL.standardizedFileURL.path
+        miniLibraryBackupTasks[folderKey]?.cancel()
+        miniLibraryBackupTasks[folderKey] = Task { [weak self] in
+            if delaySeconds > 0 {
+                try? await Task.sleep(for: .seconds(delaySeconds))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingPrimaryEdits()
+            let matchingAssets = self.photos.filter { asset in
+                !asset.isTrashed && asset.linkedSourceFolderURL?.standardizedFileURL.path == folderKey
+            }
+            guard !matchingAssets.isEmpty else {
+                self.miniLibraryBackupTasks.removeValue(forKey: folderKey)
+                return
+            }
+            let localMasksDir = self.masksDirectory
+            _ = await Task.detached(priority: .utility) {
+                MiniLibraryStore.shared.backupFolderSync(
+                    folderURL,
+                    assets: matchingAssets,
+                    localMasksDirectory: localMasksDir
+                )
+            }.value
+            self.miniLibraryBackupTasks.removeValue(forKey: folderKey)
         }
     }
 
@@ -4333,16 +4385,23 @@ public final class LibraryViewModel {
         skipExisting: Bool,
         autoApplyVicStyle: Bool = false,
         autoApplyAppleStyle: Bool = true,
-        autoApplyGeometry: Bool = false
+        autoApplyGeometry: Bool = false,
+        linkInPlace: Bool = false
     ) {
         guard let catalog, !isImporting else { return }
         cancelBackgroundPreAnalysis()
         let candidates = importCandidates
         showImportSheet = false
         isImporting = true
-        statusMessage = autoApplyAppleStyle
-            ? "正在匯入並套用 Apple 風格..."
-            : "正在匯入已選取的照片（無風格）..."
+        if linkInPlace {
+            statusMessage = autoApplyAppleStyle
+                ? "正在連結原檔並套用 Apple 風格（不複製原檔）..."
+                : "正在連結原檔（不複製原檔）..."
+        } else {
+            statusMessage = autoApplyAppleStyle
+                ? "正在匯入並套用 Apple 風格..."
+                : "正在匯入已選取的照片（無風格）..."
+        }
 
         let jumpedFolder = ensureAndJumpToImportDateFolder(
             for: candidates,
@@ -4354,20 +4413,17 @@ public final class LibraryViewModel {
         importTask?.cancel()
         importTask = Task {
             do {
-                var didAutoSelectFirst = false
                 let imported = try await PhotoImporter.importCandidates(
                     candidates,
                     into: catalog,
                     skipExisting: skipExisting,
                     autoApplyVicStyle: autoApplyVicStyle,
                     autoApplyAppleStyle: autoApplyAppleStyle && !autoApplyVicStyle,
+                    linkInPlace: linkInPlace,
                     onPhotoImported: { [weak self] asset in
                         Task { @MainActor [weak self] in
                             guard let self, self.isImporting else { return }
-                            let autoSelect = shouldAutoSelectFirst && !didAutoSelectFirst
-                            if autoSelect {
-                                didAutoSelectFirst = true
-                            }
+                            let autoSelect = shouldAutoSelectFirst && self.primaryPhotoID == nil
                             self.appendStreamedImportedPhoto(asset, autoSelectIfFirst: autoSelect)
                         }
                     },
@@ -4421,7 +4477,19 @@ public final class LibraryViewModel {
                     self.selectSinglePhoto(first.id)
                 }
                 let skippedCount = candidates.filter { $0.isSelected && skipExisting && $0.alreadyExists }.count
-                self.statusMessage = "匯入完成：新增 \(imported.count) 張" + (skippedCount > 0 ? "，略過已存在 \(skippedCount) 張" : "")
+                self.statusMessage = (linkInPlace ? "連結完成：新增 \(imported.count) 張（不複製原檔）" : "匯入完成：新增 \(imported.count) 張") + (skippedCount > 0 ? "，略過已存在 \(skippedCount) 張" : "")
+
+                if linkInPlace && !imported.isEmpty {
+                    var linkedFolders: [String: URL] = [:]
+                    for asset in imported {
+                        if let folder = asset.linkedSourceFolderURL {
+                            linkedFolders[folder.standardizedFileURL.path] = folder
+                        }
+                    }
+                    for folder in linkedFolders.values {
+                        self.scheduleMiniLibraryBackup(for: folder, delaySeconds: 3.0)
+                    }
+                }
 
                 if !imported.isEmpty {
                     Task.detached(priority: .utility) { [weak self] in

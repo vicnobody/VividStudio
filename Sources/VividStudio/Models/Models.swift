@@ -1243,6 +1243,18 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
     public var caption: String = ""
     public var isTrashed: Bool = false
     public var trashedAt: Date? = nil
+    /// Non-nil when imported in "Link Only (No Copy)" mode; points to the original file on disk.
+    public var linkedSourcePath: String? = nil
+
+    public var isLinked: Bool {
+        guard let p = linkedSourcePath else { return false }
+        return !p.isEmpty
+    }
+
+    public var linkedSourceFolderURL: URL? {
+        guard let p = linkedSourcePath, !p.isEmpty else { return nil }
+        return URL(fileURLWithPath: p).deletingLastPathComponent()
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1263,6 +1275,7 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         case caption
         case isTrashed
         case trashedAt
+        case linkedSourcePath
     }
 
     public init(
@@ -1283,7 +1296,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         edits: EditParameters = EditParameters(),
         caption: String = "",
         isTrashed: Bool = false,
-        trashedAt: Date? = nil
+        trashedAt: Date? = nil,
+        linkedSourcePath: String? = nil
     ) {
         self.id = id
         self.relativePath = relativePath
@@ -1303,6 +1317,7 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         self.caption = caption
         self.isTrashed = isTrashed
         self.trashedAt = trashedAt
+        self.linkedSourcePath = linkedSourcePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -1325,6 +1340,7 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         self.caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
         self.isTrashed = try c.decodeIfPresent(Bool.self, forKey: .isTrashed) ?? false
         self.trashedAt = try c.decodeIfPresent(Date.self, forKey: .trashedAt)
+        self.linkedSourcePath = try c.decodeIfPresent(String.self, forKey: .linkedSourcePath)
     }
 }
 

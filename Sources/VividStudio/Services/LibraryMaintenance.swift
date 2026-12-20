@@ -611,7 +611,7 @@ public enum LibraryMaintenance {
         }
 
         var removedCount = 0
-        for asset in existingPhotos where !asset.isTrashed {
+        for asset in existingPhotos where !asset.isTrashed && !asset.isLinked {
             if scanResult.diskFilesByRelPath[asset.relativePath] == nil {
                 try? await catalog.deletePhoto(id: asset.id)
                 removedCount += 1
@@ -646,12 +646,12 @@ public enum LibraryMaintenance {
         ) {
             for case let fileURL as URL in enumerator {
                 let stdPath = fileURL.standardizedFileURL.path
-                if stdPath == r5DirPath || stdPath.hasPrefix(r5DirPath + "/") {
+                if stdPath == r5DirPath || stdPath.hasPrefix(r5DirPath + "/") || fileURL.lastPathComponent.lowercased() == MiniLibraryStore.folderName {
                     enumerator.skipDescendants()
                     continue
                 }
-                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
-                guard vals?.isRegularFile == true else { continue }
+                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
                 let ext = fileURL.pathExtension.lowercased()
                 guard PhotoImporter.supportedExtensions.contains(ext) else { continue }
                 if stdPath.hasPrefix(rootPrefix) {
